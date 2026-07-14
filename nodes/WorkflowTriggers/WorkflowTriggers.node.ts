@@ -228,7 +228,10 @@ export class WorkflowTriggers implements INodeType {
 							nodes = [];
 						}
 					}
-					const hasManualTrigger = Array.isArray(nodes) && nodes.some((node) => node.type === 'multipleManualTrigger');
+					const hasManualTrigger = Array.isArray(nodes) && nodes.some((node) => {
+						const type = node.type as string;
+						return type === 'multipleManualTrigger' || (typeof type === 'string' && type.endsWith('.multipleManualTrigger'));
+					});
 					if (hasManualTrigger) {
 						options.push({
 							name: (wf.name as string) || (wf.id as string),
@@ -268,7 +271,8 @@ export class WorkflowTriggers implements INodeType {
 				const options: INodePropertyOptions[] = [];
 				if (Array.isArray(nodes)) {
 					for (const node of nodes) {
-						if (node.type === 'multipleManualTrigger') {
+						const type = node.type as string;
+						if (type === 'multipleManualTrigger' || (typeof type === 'string' && type.endsWith('.multipleManualTrigger'))) {
 							options.push({
 								name: (node.name as string) || 'Multiple Manual Trigger',
 								value: node.name as string,
