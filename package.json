@@ -1,6 +1,6 @@
 {
 	"name": "n8n-nodes-workflow-triggers",
-	"version": "1.0.4",
+	"version": "1.0.5",
 	"description": "n8n community node plugin to programmatically control and trigger Multiple Manual Trigger nodes in workflows. Dependent on n8n-nodes-multiple-manual-triggers.",
 	"license": "MIT",
 	"homepage": "",

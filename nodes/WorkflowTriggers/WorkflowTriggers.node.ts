@@ -13,30 +13,46 @@ import {
 
 async function getWorkflowRepository(): Promise<any> {
 	try {
-		// Use require.main.require to resolve typedi and typeorm from n8n's main process node_modules.
+		// Use require.main.require to resolve from n8n's main process node_modules.
 		// This bypasses isolated dependency trees and prevents TypEDI Container duplication.
 		const mainRequire = require.main ? require.main.require : require;
-		const typedi = mainRequire('typedi');
-		const typeorm = mainRequire('typeorm');
-		const Container = typedi.Container;
-		const DataSource = typeorm.DataSource;
+		
+		// n8n uses the '@n8n/di' package for its container services, not standard 'typedi'
+		const Container = mainRequire('@n8n/di').Container;
 
+		// Try to resolve WorkflowRepository from @n8n/db or n8n-core
+		let WorkflowRepository;
+		try {
+			WorkflowRepository = mainRequire('@n8n/db').WorkflowRepository;
+		} catch {
+			try {
+				WorkflowRepository = mainRequire('n8n-core').WorkflowRepository;
+			} catch {
+				// Fallback
+			}
+		}
+
+		if (WorkflowRepository) {
+			const repo = Container.get(WorkflowRepository);
+			if (repo) {
+				return repo;
+			}
+		}
+
+		// Fallback to DataSource if WorkflowRepository class isn't directly resolvable
+		let typeorm;
+		try {
+			typeorm = mainRequire('typeorm');
+		} catch {
+			typeorm = require('typeorm');
+		}
+		const DataSource = typeorm.DataSource;
 		const dataSource = Container.get(DataSource);
 		if (dataSource) {
 			return dataSource.getRepository('WorkflowEntity');
 		}
 	} catch {
-		// Fallback to local require if require.main isn't available
-		try {
-			const Container = require('typedi').Container;
-			const DataSource = require('typeorm').DataSource;
-			const dataSource = Container.get(DataSource);
-			if (dataSource) {
-				return dataSource.getRepository('WorkflowEntity');
-			}
-		} catch {
-			// Fail silently and throw below
-		}
+		// Fail silently and throw below
 	}
 	throw new Error('Could not retrieve database connection.');
 }
