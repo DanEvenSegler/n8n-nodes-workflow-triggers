@@ -6,34 +6,70 @@ import {
 	INodePropertyOptions,
 	INodeType,
 	INodeTypeDescription,
+	IWorkflowBase,
 	NodeConnectionTypes,
 	NodeOperationError,
 } from 'n8n-workflow';
+import { Container } from 'typedi';
+import { DataSource, Repository } from 'typeorm';
 
-interface WorkflowNode {
-	type: string;
-	name: string;
+async function getWorkflowRepository(): Promise<Repository<IDataObject> | null> {
+	try {
+		const dataSource = Container.get(DataSource);
+		if (dataSource) {
+			return dataSource.getRepository('WorkflowEntity') as Repository<IDataObject>;
+		}
+	} catch {
+		// Fallback
+	}
+	return null;
 }
 
-interface WorkflowData {
-	id: string;
-	name: string;
-	nodes?: WorkflowNode[];
-}
+function prepareWorkflowForExecution(workflow: IDataObject, targetNodeName: string): IDataObject | null {
+	let nodes: IDataObject[] = [];
+	if (typeof workflow.nodes === 'string') {
+		try {
+			nodes = JSON.parse(workflow.nodes) as IDataObject[];
+		} catch {
+			nodes = [];
+		}
+	} else if (Array.isArray(workflow.nodes)) {
+		nodes = JSON.parse(JSON.stringify(workflow.nodes)) as IDataObject[];
+	}
 
-interface ExecutionsResponse {
-	status: string;
-	finished: boolean;
-	data?: {
-		resultData?: {
-			runData?: Record<string, Array<{
-				data?: {
-					main?: Array<Array<{
-						json?: Record<string, unknown>;
-					}>>;
-				};
-			}>>;
-		};
+	const targetNode = nodes.find((n) => n.name === targetNodeName);
+	if (!targetNode) {
+		return null;
+	}
+
+	targetNode.type = 'n8n-nodes-base.executeWorkflowTrigger';
+
+	for (const node of nodes) {
+		if (node.name !== targetNodeName && (
+			node.type === 'n8n-nodes-base.executeWorkflowTrigger' ||
+			node.type === 'n8n-nodes-base.start' ||
+			node.type === 'n8n-nodes-base.manualTrigger'
+		)) {
+			node.type = 'n8n-nodes-base.noOp';
+		}
+	}
+
+	const connections = typeof workflow.connections === 'string'
+		? JSON.parse(workflow.connections) as IDataObject
+		: JSON.parse(JSON.stringify(workflow.connections || {}));
+
+	return {
+		id: workflow.id,
+		name: workflow.name,
+		active: workflow.active,
+		nodes,
+		connections,
+		settings: typeof workflow.settings === 'string'
+			? JSON.parse(workflow.settings) as IDataObject
+			: (workflow.settings || {}),
+		staticData: typeof workflow.staticData === 'string'
+			? JSON.parse(workflow.staticData) as IDataObject
+			: (workflow.staticData || {}),
 	};
 }
 
@@ -55,12 +91,6 @@ export class WorkflowTriggers implements INodeType {
 		},
 		inputs: [NodeConnectionTypes.Main],
 		outputs: [NodeConnectionTypes.Main],
-		credentials: [
-			{
-				name: 'n8nWorkflowTriggersApi',
-				required: true,
-			},
-		],
 		properties: [
 			{
 				displayName: 'Workflow Name or ID',
@@ -134,13 +164,6 @@ export class WorkflowTriggers implements INodeType {
 				default: {},
 				options: [
 					{
-						displayName: 'Timeout (Seconds)',
-						name: 'timeout',
-						type: 'number',
-						default: 60,
-						description: 'Max time to wait for the triggered workflow to finish executing',
-					},
-					{
 						displayName: 'Fail Node on Workflow Failure',
 						name: 'failOnWorkflowFail',
 						type: 'boolean',
@@ -155,104 +178,112 @@ export class WorkflowTriggers implements INodeType {
 	methods = {
 		loadOptions: {
 			async getWorkflows(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
-				if (!credentials) {
-					throw new NodeOperationError(this.getNode(), 'No credentials configured');
+				const workflowRepository = await getWorkflowRepository();
+				if (!workflowRepository) {
+					throw new NodeOperationError(this.getNode(), 'Could not retrieve database connection.');
 				}
-				const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
+				const workflows = await workflowRepository.find({
+					select: ['id', 'name', 'nodes'],
+				});
 
-				const response = await this.helpers.httpRequestWithAuthentication.call(
-					this,
-					'n8nWorkflowTriggersApi',
-					{
-						method: 'GET',
-						url: `${baseUrl}/api/v1/workflows`,
-						json: true,
-					},
-				) as { data: WorkflowData[] };
-
-				const workflows = response.data || [];
 				const options: INodePropertyOptions[] = [];
-
 				for (const wf of workflows) {
-					const hasManualTrigger = !wf.nodes || wf.nodes.some((node) => node.type === 'multipleManualTrigger');
+					let nodes = wf.nodes;
+					if (typeof nodes === 'string') {
+						try {
+							nodes = JSON.parse(nodes) as IDataObject[];
+						} catch {
+							nodes = [];
+						}
+					}
+					const hasManualTrigger = Array.isArray(nodes) && nodes.some((node) => node.type === 'multipleManualTrigger');
 					if (hasManualTrigger) {
 						options.push({
-							name: wf.name || wf.id,
-							value: wf.id,
+							name: (wf.name as string) || (wf.id as string),
+							value: wf.id as string,
 						});
 					}
 				}
+
+				options.sort((a, b) => a.name.localeCompare(b.name));
 				return options;
 			},
 
 			async getTriggerNodes(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
-				if (!credentials) {
-					throw new NodeOperationError(this.getNode(), 'No credentials configured');
-				}
-				const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
-
 				const workflowId = this.getCurrentNodeParameter('workflowId') as string;
 				if (!workflowId) {
 					return [];
 				}
 
-				const wf = await this.helpers.httpRequestWithAuthentication.call(
-					this,
-					'n8nWorkflowTriggersApi',
-					{
-						method: 'GET',
-						url: `${baseUrl}/api/v1/workflows/${workflowId}`,
-						json: true,
-					},
-				) as WorkflowData;
+				const workflowRepository = await getWorkflowRepository();
+				if (!workflowRepository) {
+					throw new NodeOperationError(this.getNode(), 'Could not retrieve database connection.');
+				}
+				const wf = await workflowRepository.findOne({ where: { id: workflowId } });
+				if (!wf) {
+					return [];
+				}
+
+				let nodes = wf.nodes;
+				if (typeof nodes === 'string') {
+					try {
+						nodes = JSON.parse(nodes) as IDataObject[];
+					} catch {
+						nodes = [];
+					}
+				}
 
 				const options: INodePropertyOptions[] = [];
-				if (wf && wf.nodes) {
-					for (const node of wf.nodes) {
+				if (Array.isArray(nodes)) {
+					for (const node of nodes) {
 						if (node.type === 'multipleManualTrigger') {
 							options.push({
-								name: node.name || 'Multiple Manual Trigger',
-								value: node.name,
+								name: (node.name as string) || 'Multiple Manual Trigger',
+								value: node.name as string,
 							});
 						}
 					}
 				}
+
+				options.sort((a, b) => a.name.localeCompare(b.name));
 				return options;
 			},
 
 			async getOutputNodes(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
-				if (!credentials) {
-					throw new NodeOperationError(this.getNode(), 'No credentials configured');
-				}
-				const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
-
 				const workflowId = this.getCurrentNodeParameter('workflowId') as string;
 				if (!workflowId) {
 					return [];
 				}
 
-				const wf = await this.helpers.httpRequestWithAuthentication.call(
-					this,
-					'n8nWorkflowTriggersApi',
-					{
-						method: 'GET',
-						url: `${baseUrl}/api/v1/workflows/${workflowId}`,
-						json: true,
-					},
-				) as WorkflowData;
+				const workflowRepository = await getWorkflowRepository();
+				if (!workflowRepository) {
+					throw new NodeOperationError(this.getNode(), 'Could not retrieve database connection.');
+				}
+				const wf = await workflowRepository.findOne({ where: { id: workflowId } });
+				if (!wf) {
+					return [];
+				}
+
+				let nodes = wf.nodes;
+				if (typeof nodes === 'string') {
+					try {
+						nodes = JSON.parse(nodes) as IDataObject[];
+					} catch {
+						nodes = [];
+					}
+				}
 
 				const options: INodePropertyOptions[] = [];
-				if (wf && wf.nodes) {
-					for (const node of wf.nodes) {
+				if (Array.isArray(nodes)) {
+					for (const node of nodes) {
 						options.push({
-							name: `${node.name} (${node.type})`,
-							value: node.name,
+							name: `${node.name as string} (${node.type as string})`,
+							value: node.name as string,
 						});
 					}
 				}
+
+				options.sort((a, b) => a.name.localeCompare(b.name));
 				return options;
 			},
 		},
@@ -262,11 +293,10 @@ export class WorkflowTriggers implements INodeType {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
 
-		const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
-		if (!credentials) {
-			throw new NodeOperationError(this.getNode(), 'No credentials configured');
+		const workflowRepository = await getWorkflowRepository();
+		if (!workflowRepository) {
+			throw new NodeOperationError(this.getNode(), 'Could not retrieve database connection.');
 		}
-		const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
 
 		for (let i = 0; i < items.length; i++) {
 			try {
@@ -274,115 +304,75 @@ export class WorkflowTriggers implements INodeType {
 				const triggerNode = this.getNodeParameter('triggerNode', i) as string;
 				const responseMode = this.getNodeParameter('responseMode', i) as 'success' | 'outputNode' | 'allNodes';
 				const outputNode = this.getNodeParameter('outputNode', i, '') as string;
-				const timeout = this.getNodeParameter('additionalFields.timeout', i, 60) as number;
 				const failOnWorkflowFail = this.getNodeParameter('additionalFields.failOnWorkflowFail', i, true) as boolean;
 
-				let runResponse: { executionId?: string; id?: string };
+				const workflow = await workflowRepository.findOne({ where: { id: workflowId } });
+				if (!workflow) {
+					throw new NodeOperationError(this.getNode(), `Workflow with ID "${workflowId}" not found.`, { itemIndex: i });
+				}
+
+				const modifiedWorkflow = prepareWorkflowForExecution(workflow, triggerNode);
+				if (!modifiedWorkflow) {
+					throw new NodeOperationError(this.getNode(), `Target node "${triggerNode}" not found in workflow.`, { itemIndex: i });
+				}
+
+				let executionData;
 				try {
-					runResponse = await this.helpers.httpRequestWithAuthentication.call(
-						this,
-						'n8nWorkflowTriggersApi',
-						{
-							method: 'POST',
-							url: `${baseUrl}/rest/workflows/${workflowId}/run`,
-							body: {
-								triggerNode,
-							},
-							json: true,
-						},
-					) as { executionId?: string; id?: string };
+					executionData = await this.executeWorkflow({ code: modifiedWorkflow as unknown as IWorkflowBase }, [items[i]]);
 				} catch (err) {
-					throw new NodeOperationError(this.getNode(), err as Error, { itemIndex: i });
-				}
-
-				const executionId = runResponse.executionId || runResponse.id;
-				if (!executionId) {
-					throw new NodeOperationError(this.getNode(), 'No execution ID returned from workflow trigger.', { itemIndex: i });
-				}
-
-				const startTime = Date.now();
-				let finished = false;
-				let executionDetails: ExecutionsResponse | null = null;
-
-				while (Date.now() - startTime < timeout * 1000) {
-					await new Promise((resolve) => setTimeout(resolve, 1000));
-
-					try {
-						executionDetails = await this.helpers.httpRequestWithAuthentication.call(
-							this,
-							'n8nWorkflowTriggersApi',
-							{
-								method: 'GET',
-								url: `${baseUrl}/api/v1/executions/${executionId}`,
-								json: true,
-							},
-						) as ExecutionsResponse;
-
-						if (executionDetails && executionDetails.finished === true) {
-							finished = true;
-							break;
-						}
-					} catch {
-						// Continue polling on temporary error
+					if (failOnWorkflowFail) {
+						throw new NodeOperationError(this.getNode(), err as Error, { itemIndex: i });
 					}
+					executionData = { executionId: 'unknown', data: [] };
 				}
 
-				if (!finished) {
-					throw new NodeOperationError(this.getNode(), `Execution timed out after ${timeout} seconds.`, { itemIndex: i });
-				}
-
-				if (!executionDetails) {
-					throw new NodeOperationError(this.getNode(), 'Could not retrieve execution details.', { itemIndex: i });
-				}
-
-				const status = executionDetails.status;
-				if (failOnWorkflowFail && status !== 'success') {
-					throw new NodeOperationError(this.getNode(), `Workflow execution failed with status: ${status}`, { itemIndex: i });
-				}
-
+				const executionId = executionData.executionId;
 				let executionOutput: IDataObject | null = null;
 
 				if (responseMode === 'success') {
 					executionOutput = {
-						success: status === 'success',
-						status,
+						success: executionId !== 'unknown',
+						status: executionId !== 'unknown' ? 'success' : 'failed',
 						executionId,
 					};
-				} else if (responseMode === 'allNodes') {
-					executionOutput = {
-						success: status === 'success',
-						status,
-						executionId,
-						runData: executionDetails.data?.resultData?.runData || {},
-					};
-				} else if (responseMode === 'outputNode') {
-					if (!outputNode) {
-						throw new NodeOperationError(this.getNode(), 'Output Node name is required when Response Mode is set to Output Node.', { itemIndex: i });
-					}
+				} else {
+					const executionDetails = await this.getExecutionDataById(executionId);
+					const runData = executionDetails?.resultData?.runData || {};
 
-					const runData = executionDetails.data?.resultData?.runData || {};
-					const nodeRuns = runData[outputNode];
-
-					if (!nodeRuns || nodeRuns.length === 0) {
+					if (responseMode === 'allNodes') {
 						executionOutput = {
-							success: status === 'success',
-							status,
+							success: executionDetails?.resultData?.error === undefined,
+							status: executionDetails?.resultData?.error ? 'failed' : 'success',
 							executionId,
-							message: `No execution data found for node "${outputNode}".`,
-							data: [],
+							runData,
 						};
-					} else {
-						const lastRun = nodeRuns[nodeRuns.length - 1];
-						const nodeOutput = lastRun.data?.main?.[0] || [];
-						const jsonItems = nodeOutput.map((item) => item.json || {});
+					} else if (responseMode === 'outputNode') {
+						if (!outputNode) {
+							throw new NodeOperationError(this.getNode(), 'Output Node name is required when Response Mode is set to Output Node.', { itemIndex: i });
+						}
 
-						executionOutput = {
-							success: status === 'success',
-							status,
-							executionId,
-							node: outputNode,
-							data: jsonItems,
-						};
+						const nodeRuns = runData[outputNode];
+						if (!nodeRuns || nodeRuns.length === 0) {
+							executionOutput = {
+								success: executionDetails?.resultData?.error === undefined,
+								status: executionDetails?.resultData?.error ? 'failed' : 'success',
+								executionId,
+								message: `No execution data found for node "${outputNode}".`,
+								data: [],
+							};
+						} else {
+							const lastRun = nodeRuns[nodeRuns.length - 1];
+							const nodeOutput = lastRun.data?.main?.[0] || [];
+							const jsonItems = nodeOutput.map((item) => item.json || {});
+
+							executionOutput = {
+								success: executionDetails?.resultData?.error === undefined,
+								status: executionDetails?.resultData?.error ? 'failed' : 'success',
+								executionId,
+								node: outputNode,
+								data: jsonItems,
+							};
+						}
 					}
 				}
 

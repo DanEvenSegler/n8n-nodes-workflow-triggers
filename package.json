@@ -31,9 +31,6 @@
 	"n8n": {
 		"n8nNodesApiVersion": 1,
 		"strict": false,
-		"credentials": [
-			"dist/credentials/N8nWorkflowTriggersApi.credentials.js"
-		],
 		"nodes": [
 			"dist/nodes/WorkflowTriggers/WorkflowTriggers.node.js"
 		]
@@ -43,6 +40,8 @@
 		"eslint": "9.29.0",
 		"prettier": "3.8.3",
 		"release-it": "20.2.0",
+		"typedi": "^0.10.0",
+		"typeorm": "^0.3.20",
 		"typescript": "5.9.3"
 	},
 	"peerDependencies": {
