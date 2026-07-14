@@ -1,4 +1,5 @@
 import {
+	IDataObject,
 	IExecuteFunctions,
 	ILoadOptionsFunctions,
 	INodeExecutionData,
@@ -6,7 +7,35 @@ import {
 	INodeType,
 	INodeTypeDescription,
 	NodeConnectionTypes,
+	NodeOperationError,
 } from 'n8n-workflow';
+
+interface WorkflowNode {
+	type: string;
+	name: string;
+}
+
+interface WorkflowData {
+	id: string;
+	name: string;
+	nodes?: WorkflowNode[];
+}
+
+interface ExecutionsResponse {
+	status: string;
+	finished: boolean;
+	data?: {
+		resultData?: {
+			runData?: Record<string, Array<{
+				data?: {
+					main?: Array<Array<{
+						json?: Record<string, unknown>;
+					}>>;
+				};
+			}>>;
+		};
+	};
+}
 
 export class WorkflowTriggers implements INodeType {
 	description: INodeTypeDescription = {
@@ -18,6 +47,8 @@ export class WorkflowTriggers implements INodeType {
 		},
 		group: ['transform'],
 		version: 1,
+		subtitle: '={{$parameter["triggerNode"]}}',
+		usableAsTool: true,
 		description: 'Trigger specific Multiple Manual Trigger nodes programmatically',
 		defaults: {
 			name: 'Workflow Triggers',
@@ -32,7 +63,7 @@ export class WorkflowTriggers implements INodeType {
 		],
 		properties: [
 			{
-				displayName: 'Workflow',
+				displayName: 'Workflow Name or ID',
 				name: 'workflowId',
 				type: 'options',
 				typeOptions: {
@@ -40,10 +71,10 @@ export class WorkflowTriggers implements INodeType {
 				},
 				default: '',
 				required: true,
-				description: 'Select the workflow containing the Multiple Manual Trigger(s)',
+				description: 'Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>',
 			},
 			{
-				displayName: 'Trigger Node',
+				displayName: 'Trigger Node Name or ID',
 				name: 'triggerNode',
 				type: 'options',
 				typeOptions: {
@@ -52,13 +83,18 @@ export class WorkflowTriggers implements INodeType {
 				},
 				default: '',
 				required: true,
-				description: 'Select the Multiple Manual Trigger node to activate',
+				description: 'Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>',
 			},
 			{
 				displayName: 'Response Mode',
 				name: 'responseMode',
 				type: 'options',
 				options: [
+					{
+						name: 'All Nodes Run Data',
+						value: 'allNodes',
+						description: 'Returns full execution data for all executed nodes',
+					},
 					{
 						name: 'Only Success / Status',
 						value: 'success',
@@ -69,17 +105,12 @@ export class WorkflowTriggers implements INodeType {
 						value: 'outputNode',
 						description: 'Returns the JSON data output by a specific node in the workflow',
 					},
-					{
-						name: 'All Nodes Run Data',
-						value: 'allNodes',
-						description: 'Returns full execution run data for all executed nodes',
-					},
 				],
 				default: 'success',
 				description: 'Choose what data to return from the execution',
 			},
 			{
-				displayName: 'Output Node',
+				displayName: 'Output Node Name or ID',
 				name: 'outputNode',
 				type: 'options',
 				typeOptions: {
@@ -93,7 +124,7 @@ export class WorkflowTriggers implements INodeType {
 				},
 				default: '',
 				required: true,
-				description: 'Select the node whose output data you want to retrieve',
+				description: 'Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>',
 			},
 			{
 				displayName: 'Additional Fields',
@@ -126,25 +157,25 @@ export class WorkflowTriggers implements INodeType {
 			async getWorkflows(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
 				if (!credentials) {
-					throw new Error('No credentials configured');
+					throw new NodeOperationError(this.getNode(), 'No credentials configured');
 				}
 				const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
-				const apiKey = credentials.apiKey as string;
 
-				const response = await this.helpers.httpRequest({
-					method: 'GET',
-					url: `${baseUrl}/api/v1/workflows`,
-					headers: {
-						'X-N8N-API-KEY': apiKey,
+				const response = await this.helpers.httpRequestWithAuthentication.call(
+					this,
+					'n8nWorkflowTriggersApi',
+					{
+						method: 'GET',
+						url: `${baseUrl}/api/v1/workflows`,
+						json: true,
 					},
-					json: true,
-				});
+				) as { data: WorkflowData[] };
 
 				const workflows = response.data || [];
 				const options: INodePropertyOptions[] = [];
 
 				for (const wf of workflows) {
-					const hasManualTrigger = !wf.nodes || wf.nodes.some((node: any) => node.type === 'multipleManualTrigger');
+					const hasManualTrigger = !wf.nodes || wf.nodes.some((node) => node.type === 'multipleManualTrigger');
 					if (hasManualTrigger) {
 						options.push({
 							name: wf.name || wf.id,
@@ -158,24 +189,24 @@ export class WorkflowTriggers implements INodeType {
 			async getTriggerNodes(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
 				if (!credentials) {
-					throw new Error('No credentials configured');
+					throw new NodeOperationError(this.getNode(), 'No credentials configured');
 				}
 				const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
-				const apiKey = credentials.apiKey as string;
 
 				const workflowId = this.getCurrentNodeParameter('workflowId') as string;
 				if (!workflowId) {
 					return [];
 				}
 
-				const wf = await this.helpers.httpRequest({
-					method: 'GET',
-					url: `${baseUrl}/api/v1/workflows/${workflowId}`,
-					headers: {
-						'X-N8N-API-KEY': apiKey,
+				const wf = await this.helpers.httpRequestWithAuthentication.call(
+					this,
+					'n8nWorkflowTriggersApi',
+					{
+						method: 'GET',
+						url: `${baseUrl}/api/v1/workflows/${workflowId}`,
+						json: true,
 					},
-					json: true,
-				});
+				) as WorkflowData;
 
 				const options: INodePropertyOptions[] = [];
 				if (wf && wf.nodes) {
@@ -194,24 +225,24 @@ export class WorkflowTriggers implements INodeType {
 			async getOutputNodes(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
 				if (!credentials) {
-					throw new Error('No credentials configured');
+					throw new NodeOperationError(this.getNode(), 'No credentials configured');
 				}
 				const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
-				const apiKey = credentials.apiKey as string;
 
 				const workflowId = this.getCurrentNodeParameter('workflowId') as string;
 				if (!workflowId) {
 					return [];
 				}
 
-				const wf = await this.helpers.httpRequest({
-					method: 'GET',
-					url: `${baseUrl}/api/v1/workflows/${workflowId}`,
-					headers: {
-						'X-N8N-API-KEY': apiKey,
+				const wf = await this.helpers.httpRequestWithAuthentication.call(
+					this,
+					'n8nWorkflowTriggersApi',
+					{
+						method: 'GET',
+						url: `${baseUrl}/api/v1/workflows/${workflowId}`,
+						json: true,
 					},
-					json: true,
-				});
+				) as WorkflowData;
 
 				const options: INodePropertyOptions[] = [];
 				if (wf && wf.nodes) {
@@ -233,10 +264,9 @@ export class WorkflowTriggers implements INodeType {
 
 		const credentials = await this.getCredentials('n8nWorkflowTriggersApi');
 		if (!credentials) {
-			throw new Error('No credentials configured');
+			throw new NodeOperationError(this.getNode(), 'No credentials configured');
 		}
 		const baseUrl = (credentials.baseUrl as string).replace(/\/$/, '');
-		const apiKey = credentials.apiKey as string;
 
 		for (let i = 0; i < items.length; i++) {
 			try {
@@ -247,64 +277,70 @@ export class WorkflowTriggers implements INodeType {
 				const timeout = this.getNodeParameter('additionalFields.timeout', i, 60) as number;
 				const failOnWorkflowFail = this.getNodeParameter('additionalFields.failOnWorkflowFail', i, true) as boolean;
 
-				let runResponse: any;
+				let runResponse: { executionId?: string; id?: string };
 				try {
-					runResponse = await this.helpers.httpRequest({
-						method: 'POST',
-						url: `${baseUrl}/rest/workflows/${workflowId}/run`,
-						headers: {
-							'X-N8N-API-KEY': apiKey,
+					runResponse = await this.helpers.httpRequestWithAuthentication.call(
+						this,
+						'n8nWorkflowTriggersApi',
+						{
+							method: 'POST',
+							url: `${baseUrl}/rest/workflows/${workflowId}/run`,
+							body: {
+								triggerNode,
+							},
+							json: true,
 						},
-						body: {
-							triggerNode,
-						},
-						json: true,
-					});
+					) as { executionId?: string; id?: string };
 				} catch (err) {
-					throw new Error(`Failed to trigger workflow execution: ${err.message}`);
+					throw new NodeOperationError(this.getNode(), err as Error, { itemIndex: i });
 				}
 
 				const executionId = runResponse.executionId || runResponse.id;
 				if (!executionId) {
-					throw new Error('No execution ID returned from workflow trigger.');
+					throw new NodeOperationError(this.getNode(), 'No execution ID returned from workflow trigger.', { itemIndex: i });
 				}
 
 				const startTime = Date.now();
 				let finished = false;
-				let executionDetails: any = null;
+				let executionDetails: ExecutionsResponse | null = null;
 
 				while (Date.now() - startTime < timeout * 1000) {
 					await new Promise((resolve) => setTimeout(resolve, 1000));
 
 					try {
-						executionDetails = await this.helpers.httpRequest({
-							method: 'GET',
-							url: `${baseUrl}/api/v1/executions/${executionId}`,
-							headers: {
-								'X-N8N-API-KEY': apiKey,
+						executionDetails = await this.helpers.httpRequestWithAuthentication.call(
+							this,
+							'n8nWorkflowTriggersApi',
+							{
+								method: 'GET',
+								url: `${baseUrl}/api/v1/executions/${executionId}`,
+								json: true,
 							},
-							json: true,
-						});
+						) as ExecutionsResponse;
 
 						if (executionDetails && executionDetails.finished === true) {
 							finished = true;
 							break;
 						}
-					} catch (pollErr) {
+					} catch {
 						// Continue polling on temporary error
 					}
 				}
 
 				if (!finished) {
-					throw new Error(`Execution timed out after ${timeout} seconds.`);
+					throw new NodeOperationError(this.getNode(), `Execution timed out after ${timeout} seconds.`, { itemIndex: i });
+				}
+
+				if (!executionDetails) {
+					throw new NodeOperationError(this.getNode(), 'Could not retrieve execution details.', { itemIndex: i });
 				}
 
 				const status = executionDetails.status;
 				if (failOnWorkflowFail && status !== 'success') {
-					throw new Error(`Workflow execution failed with status: ${status}`);
+					throw new NodeOperationError(this.getNode(), `Workflow execution failed with status: ${status}`, { itemIndex: i });
 				}
 
-				let executionOutput: any = null;
+				let executionOutput: IDataObject | null = null;
 
 				if (responseMode === 'success') {
 					executionOutput = {
@@ -321,7 +357,7 @@ export class WorkflowTriggers implements INodeType {
 					};
 				} else if (responseMode === 'outputNode') {
 					if (!outputNode) {
-						throw new Error('Output Node name is required when Response Mode is set to Output Node.');
+						throw new NodeOperationError(this.getNode(), 'Output Node name is required when Response Mode is set to Output Node.', { itemIndex: i });
 					}
 
 					const runData = executionDetails.data?.resultData?.runData || {};
@@ -338,7 +374,7 @@ export class WorkflowTriggers implements INodeType {
 					} else {
 						const lastRun = nodeRuns[nodeRuns.length - 1];
 						const nodeOutput = lastRun.data?.main?.[0] || [];
-						const jsonItems = nodeOutput.map((item: any) => item.json || {});
+						const jsonItems = nodeOutput.map((item) => item.json || {});
 
 						executionOutput = {
 							success: status === 'success',
@@ -350,13 +386,25 @@ export class WorkflowTriggers implements INodeType {
 					}
 				}
 
-				returnData.push({ json: executionOutput });
+				if (executionOutput) {
+					returnData.push({
+						json: executionOutput,
+						pairedItem: {
+							item: i,
+						},
+					});
+				}
 
 			} catch (error) {
 				if (this.continueOnFail()) {
-					returnData.push({ json: { error: error.message } });
+					returnData.push({
+						json: { error: (error as Error).message },
+						pairedItem: {
+							item: i,
+						},
+					});
 				} else {
-					throw error;
+					throw new NodeOperationError(this.getNode(), error as Error, { itemIndex: i });
 				}
 			}
 		}
