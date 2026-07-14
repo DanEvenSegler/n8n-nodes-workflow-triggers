@@ -10,19 +10,35 @@ import {
 	NodeConnectionTypes,
 	NodeOperationError,
 } from 'n8n-workflow';
-import { Container } from 'typedi';
-import { DataSource, Repository } from 'typeorm';
 
-async function getWorkflowRepository(): Promise<Repository<IDataObject> | null> {
+async function getWorkflowRepository(): Promise<any> {
 	try {
+		// Use require.main.require to resolve typedi and typeorm from n8n's main process node_modules.
+		// This bypasses isolated dependency trees and prevents TypEDI Container duplication.
+		const mainRequire = require.main ? require.main.require : require;
+		const typedi = mainRequire('typedi');
+		const typeorm = mainRequire('typeorm');
+		const Container = typedi.Container;
+		const DataSource = typeorm.DataSource;
+
 		const dataSource = Container.get(DataSource);
 		if (dataSource) {
-			return dataSource.getRepository('WorkflowEntity') as Repository<IDataObject>;
+			return dataSource.getRepository('WorkflowEntity');
 		}
 	} catch {
-		// Fallback
+		// Fallback to local require if require.main isn't available
+		try {
+			const Container = require('typedi').Container;
+			const DataSource = require('typeorm').DataSource;
+			const dataSource = Container.get(DataSource);
+			if (dataSource) {
+				return dataSource.getRepository('WorkflowEntity');
+			}
+		} catch {
+			// Fail silently and throw below
+		}
 	}
-	return null;
+	throw new Error('Could not retrieve database connection.');
 }
 
 function prepareWorkflowForExecution(workflow: IDataObject, targetNodeName: string): IDataObject | null {
